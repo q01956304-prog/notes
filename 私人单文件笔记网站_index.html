@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>私人笔记（仅你）</title>
+  <style>
+    :root{--bg:#0f1724;--panel:#0b1220;--accent:#10b981;--muted:#94a3b8;--glass: rgba(255,255,255,0.04)}
+    html,body{height:100%;margin:0;background:linear-gradient(180deg,#071024 0%, #07182a 100%);font-family:system-ui,Segoe UI,Roboto,'Helvetica Neue',Arial}
+    .app{height:100%;display:flex;flex-direction:column}
+    header{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;color:white}
+    header h1{font-size:16px;margin:0}
+    .controls{display:flex;gap:8px}
+    button{background:var(--glass);border:1px solid rgba(255,255,255,0.06);color:#e6eef6;padding:8px 10px;border-radius:10px;font-weight:600}
+    main{flex:1;display:flex;padding:10px}
+    .editor{flex:1;display:flex;flex-direction:column;background:rgba(255,255,255,0.02);border-radius:12px;padding:10px}
+    textarea{flex:1;width:100%;resize:none;background:transparent;border:none;color:#e6eef6;font-size:16px;outline:none;padding:12px;line-height:1.6}
+    .meta{display:flex;justify-content:space-between;align-items:center;font-size:13px;color:var(--muted);padding:6px 2px}
+    .notes-list{width:280px;max-width:40%;margin-left:12px;background:rgba(255,255,255,0.02);border-radius:12px;padding:8px;display:flex;flex-direction:column}
+    .note-item{padding:8px;border-radius:8px;margin-bottom:8px;background:rgba(255,255,255,0.01);cursor:pointer}
+    .note-item small{display:block;color:var(--muted)}
+    .modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,0.6);display:flex;align-items:center;justify-content:center}
+    .modal{background:#071428;padding:18px;border-radius:12px;min-width:300px;color:#eaf2ff}
+    input[type=password],input[type=text]{width:100%;padding:10px;border-radius:8px;border:1px solid rgba(255,255,255,0.06);background:transparent;color:#eaf2ff}
+    .row{display:flex;gap:8px}
+    @media(max-width:700px){.notes-list{display:none}.meta{font-size:12px}header h1{font-size:14px}}
+  </style>
+</head>
+<body>
+  <div class="app" id="app">
+    <header>
+      <h1>私人笔记 — 仅限你使用</h1>
+      <div class="controls">
+        <button id="newBtn">新建 (Ctrl+N)</button>
+        <button id="exportBtn">导出</button>
+        <button id="importBtn">导入</button>
+        <button id="lockBtn">锁定/退出</button>
+      </div>
+    </header>
+
+    <main>
+      <div class="editor">
+        <div class="meta">
+          <div id="status">未登录</div>
+          <div id="autosave">—</div>
+        </div>
+        <textarea id="editorArea" placeholder="在这里记录你的想法...（支持长按移动端）"></textarea>
+      </div>
+
+      <aside class="notes-list" id="notesList" aria-hidden="true">
+        <!-- 列表由 JS 填充 -->
+      </aside>
+    </main>
+  </div>
+
+  <!-- 密码模态框 -->
+  <template id="authTpl">
+    <div class="modal-backdrop">
+      <div class="modal">
+        <div id="authBody"></div>
+      </div>
+    </div>
+  </template>
+
+<script>
+// ----------------------
+// 简要说明：
+// - 本页面完全在浏览器本地运行（local-only）。
+// - 笔记使用密码派生密钥并通过 Web Crypto AES-GCM 加密，密文保存在 localStorage (key: 'secure_notes_v1')。
+// - 初次使用请设置密码；此密码不会发送到任何服务器，但如果忘记密码，将无法解密已存内容。
+// - 可导出/导入加密的 JSON 备份（用于在设备间迁移）。
+// ----------------------
+
+const editor = document.getElementById('editorArea');
+const status = document.getElementById('status');
+const autosave = document.getElementById('autosave');
+const notesList = document.getElementById('notesList');
+const app = document.getElementById('app');
+
+let masterKey = null; // CryptoKey derived from PIN
+let notes = []; // {id,timestamp,content}
+let currentNoteId = null;
+let autosaveTimer = null;
+
+// util: generate id
+function uid(){return Date.now().toString(36)+Math.random().toString(36).slice(2,8)}
+
+// ----------------- WebCrypto helpers -----------------
+async function deriveKeyFromPassword(password, salt){
+  const enc = new TextEncoder();
+  const baseKey = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey(
+    {name:'PBKDF2',salt:enc.encode(salt),iterations:100000,hash:'SHA-256'},
+    baseKey,
+    {name:'AES-GCM',length:256},
+    false,
+    ['encrypt','decrypt']
+  );
+  return key;
+}
+
+async function encryptData(key, obj){
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const enc = new TextEncoder();
+  const data = enc.encode(JSON.stringify(obj));
+  const ct = await crypto.subtle.encrypt({name:'AES-GCM',iv}, key, data);
+  const buf = new Uint8Array(ct);
+  // store iv + ct as base64
+  const combined = new Uint8Array(iv.length + buf.length);
+  combined.set(iv,0); combined.set(buf, iv.length);
+  return btoa(String.fromCharCode(...combined));
+}
+
+async function decryptData(key, b64){
+  const bin = Uint8Array.from(atob(b64), c=>c.charCodeAt(0));
+  const iv = bin.slice(0,12);
+  const ct = bin.slice(12).buffer;
+  const dec = await crypto.subtle.decrypt({name:'AES-GCM',iv}, key, ct);
+  const decStr = new TextDecoder().decode(dec);
+  return JSON.parse(decStr);
+}
+
+// ----------------- storage -----------------
+function storageSaveRaw(key, value){ localStorage.setItem(key, value); }
+function storageLoadRaw(key){ return localStorage.getItem(key); }
+
+async function saveEncryptedNotes(){
+  if(!masterKey) return;
+  const payload = {notes,version:1,created:new Date().toISOString()};
+  const cipher = await encryptData(masterKey, payload);
+  storageSaveRaw('secure_notes_v1', cipher);
+  autosave.textContent = '已保存 ' + new Date().toLocaleString();
+}
+
+async function loadEncryptedNotes(){
+  const cipher = storageLoadRaw('secure_notes_v1');
+  if(!cipher) return null;
+  try{
+    const obj = await decryptData(masterKey, cipher);
+    return obj;
+  }catch(e){
+    return null;
+  }
+}
+
+// ----------------- UI -----------------
+function renderList(){
+  notesList.innerHTML='';
+  notes.slice().reverse().forEach(n=>{
+    const d = document.createElement('div');
+    d.className='note-item';
+    d.innerHTML = '<strong>'+ (n.content.slice(0,50).replace(/\n/g,' ' )||'（空）') +'</strong><small>'+ new Date(n.timestamp).toLocaleString() +'</small>';
+    d.onclick = ()=>{ openNote(n.id); };
+    notesList.appendChild(d);
+  });
+}
+
+function openNote(id){
+  const n = notes.find(x=>x.id===id);
+  if(!n) return;
+  currentNoteId = id;
+  editor.value = n.content;
+}
+
+function newNote(){
+  const n = {id:uid(),timestamp:Date.now(),content:''};
+  notes.push(n);
+  currentNoteId = n.id;
+  editor.value='';
+  renderList();
+}
+
+// autosave logic
+function scheduleAutosave(){
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(async ()=>{
+    if(currentNoteId){
+      const n = notes.find(x=>x.id===currentNoteId);
+      if(n){ n.content = editor.value; n.timestamp = Date.now(); }
+    }
+    await saveEncryptedNotes();
+    renderList();
+  },800);
+}
+
+// ----------------- Auth flows -----------------
+function showModal(html){
+  const tpl = document.getElementById('authTpl');
+  const clone = tpl.content.cloneNode(true);
+  const backdrop = clone.querySelector('.modal-backdrop');
+  document.body.appendChild(backdrop);
+  backdrop.querySelector('#authBody').innerHTML = html;
+  return backdrop;
+}
+
+function closeModal(backdrop){ document.body.removeChild(backdrop); }
+
+async function askPasswordFlow(){
+  const existing = storageLoadRaw('secure_notes_v1');
+  if(!existing){
+    // 设置新密码
+    const backdrop = showModal(`
+      <h3>首次使用 — 设置访问密码</h3>
+      <p>请设置一个密码（将用于本地加密，忘记后无法恢复）</p>
+      <input id="pw1" type="password" placeholder="输入密码" />
+      <input id="pw2" type="password" placeholder="再次输入密码" style="margin-top:8px"/>
+      <div class="row" style="margin-top:10px"><button id="setBtn">设置并进入</button></div>
+    `);
+    backdrop.querySelector('#setBtn').onclick = async ()=>{
+      const a = backdrop.querySelector('#pw1').value;
+      const b = backdrop.querySelector('#pw2').value;
+      if(!a || a.length<4){ alert('密码请至少4位'); return; }
+      if(a!==b){ alert('两次密码不一致'); return; }
+      masterKey = await deriveKeyFromPassword(a, 'notes_salt_v1');
+      notes = []; currentNoteId = null; await saveEncryptedNotes();
+      closeModal(backdrop); onUnlock();
+    };
+  }else{
+    // 请求输入密码
+    const backdrop = showModal(`
+      <h3>输入访问密码</h3>
+      <p>这是本地加密密码，正确才能打开你的笔记</p>
+      <input id="pw" type="password" placeholder="输入密码" />
+      <div class="row" style="margin-top:10px"><button id="enterBtn">解锁</button></div>
+    `);
+    backdrop.querySelector('#enterBtn').onclick = async ()=>{
+      const p = backdrop.querySelector('#pw').value;
+      if(!p){ alert('请输入密码'); return; }
+      const k = await deriveKeyFromPassword(p,'notes_salt_v1');
+      masterKey = k;
+      const obj = await loadEncryptedNotes();
+      if(!obj){ alert('密码错误或数据损坏'); masterKey=null; return; }
+      notes = obj.notes || [];
+      currentNoteId = notes.length?notes[notes.length-1].id:null;
+      if(currentNoteId) editor.value = notes.find(x=>x.id===currentNoteId).content || '';
+      closeModal(backdrop);
+      onUnlock();
+    };
+  }
+}
+
+function onUnlock(){
+  status.textContent = '已解锁 — 本地离线保存';
+  notesList.style.display = '';
+  renderList();
+  if(!currentNoteId) newNote();
+}
+
+// lock/exit: clear masterKey from memory
+function lockApp(){
+  masterKey = null; notes = []; currentNoteId = null; editor.value=''; status.textContent='已锁定'; notesList.style.display='none';
+  askPasswordFlow();
+}
+
+// ----------------- buttons -----------------
+document.getElementById('newBtn').onclick = ()=>{ newNote(); };
+editor.addEventListener('input', ()=>{ scheduleAutosave(); });
+document.getElementById('lockBtn').onclick = ()=>{ if(confirm('锁定并退出？')){ lockApp(); }};
+
+document.getElementById('exportBtn').onclick = ()=>{
+  const data = storageLoadRaw('secure_notes_v1');
+  if(!data){ alert('暂无内容可导出'); return; }
+  const blob = new Blob([JSON.stringify({payload:data})], {type:'application/json'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href=url; a.download = 'my_notes_backup.json'; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+};
+
+document.getElementById('importBtn').onclick = ()=>{
+  const inp = document.createElement('input'); inp.type='file'; inp.accept='application/json';
+  inp.onchange = async (e)=>{
+    const f = e.target.files[0]; if(!f) return; const txt = await f.text();
+    try{
+      const obj = JSON.parse(txt);
+      if(obj.payload){ storageSaveRaw('secure_notes_v1', obj.payload); alert('导入成功，请重新输入密码以解密数据'); lockApp(); }
+      else alert('文件格式不识别');
+    }catch(e){ alert('导入失败：' + e.message); }
+  };
+  inp.click();
+};
+
+// keyboard shortcuts
+window.addEventListener('keydown', (e)=>{
+  if((e.ctrlKey||e.metaKey) && e.key.toLowerCase()==='s'){ e.preventDefault(); saveEncryptedNotes(); }
+  if((e.ctrlKey||e.metaKey) && e.key.toLowerCase()==='n'){ e.preventDefault(); newNote(); }
+});
+
+// on load
+(async ()=>{
+  status.textContent = '等待密码...';
+  await askPasswordFlow();
+})();
+
+</script>
+</body>
+</html>
